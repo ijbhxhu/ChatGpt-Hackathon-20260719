@@ -11,7 +11,9 @@ type FallEvent = {
 type LineBinding = { role: "elder" | "family"; displayName?: string; boundAt: string };
 type BindingCode = { role: "elder" | "family"; code: string; command: string; expiresAt: string };
 
-const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "").replace(/\/$/, "");
+const API_BASE = (
+  process.env.NEXT_PUBLIC_API_BASE_URL || "https://elder-care-ai-hub.jira-assistant.workers.dev"
+).replace(/\/$/, "");
 const statusLabels: Record<string, string> = {
   DETECTED: "已偵測", NO_FALL: "未偵測到跌倒", WAITING_ELDER_RESPONSE: "等待長輩回覆",
   ELDER_SAFE: "長輩回覆安全", HELP_REQUESTED: "需要協助", FAMILY_NOTIFIED: "已通知家屬", FAILED: "處理失敗"
