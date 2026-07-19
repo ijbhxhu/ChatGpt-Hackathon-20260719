@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { Container, getContainer } from "@cloudflare/containers";
-import { env as runtimeEnv } from "cloudflare:workers";
+import { env as runtimeEnv, waitUntil } from "cloudflare:workers";
 
 export { ContainerProxy } from "@cloudflare/containers";
 
@@ -9,6 +9,9 @@ type Detection = { isFall: boolean; confidence: number; reason: string };
 type TopicKind = "info" | "status" | "meta" | "image";
 type TopicRoute = { deviceId: string; kind: TopicKind };
 type LineRole = "elder" | "family";
+type EventResponseResult = { found: boolean; accepted: boolean; status?: FallStatus };
+
+const ELDER_RESPONSE_TIMEOUT_MS = 5_000;
 
 export class MqttContainer extends Container<Env> {
   defaultPort = 8080;
@@ -201,6 +204,9 @@ async function handleImage(request: Request, deviceId: string, env: Env): Promis
       await askElder(env, id);
       status = "WAITING_ELDER_RESPONSE";
       await updateStatus(env, id, status);
+      waitUntil(escalateUnansweredEvent(env, id, detectedAt).catch(error => {
+        console.error(JSON.stringify({ event: "elder_response_timeout_failed", eventId: id, error: String(error) }));
+      }));
     } catch (error) {
       status = "FAILED";
       await updateStatus(env, id, status, { error: String(error) });
@@ -381,20 +387,17 @@ async function lineReply(env: Env, replyToken: string, text: string) {
 }
 
 async function handleLinePostback(id: string, action: "safe" | "need_help", replyToken: string | undefined, env: Env) {
-  const event = await env.DB.prepare("SELECT status FROM fall_events WHERE id = ?")
-    .bind(id).first<{ status: FallStatus }>();
-  if (!event) {
+  const result = await respondToEvent(id, action, env);
+  if (!result.found) {
     if (replyToken) await lineReply(env, replyToken, "找不到這筆照護事件，請聯絡照護人員確認。");
     return;
   }
-  if (event.status !== "WAITING_ELDER_RESPONSE") {
+  if (!result.accepted) {
     if (replyToken) await lineReply(env, replyToken, "這筆照護事件已處理完成，無需重複操作。");
     return;
   }
-
-  const response = await applyResponse(id, action, env);
   if (!replyToken) return;
-  if (!response.ok) {
+  if (result.status === "FAILED") {
     await lineReply(env, replyToken, "處理失敗，請稍後再試或直接聯絡家屬。");
     return;
   }
@@ -404,23 +407,62 @@ async function handleLinePostback(id: string, action: "safe" | "need_help", repl
 }
 
 async function applyResponse(id: string, action: "safe" | "need_help", env: Env) {
-  const event = await env.DB.prepare("SELECT * FROM fall_events WHERE id = ?").bind(id).first<Record<string, unknown>>();
-  if (!event) return json({ error: "Event not found" }, env, 404);
-  if (event.status !== "WAITING_ELDER_RESPONSE") return json(event, env);
+  const result = await respondToEvent(id, action, env);
+  if (!result.found) return json({ error: "Event not found" }, env, 404);
+  return json({ id, status: result.status, accepted: result.accepted }, env, result.status === "FAILED" ? 502 : 200);
+}
+
+async function respondToEvent(id: string, action: "safe" | "need_help", env: Env): Promise<EventResponseResult> {
+  const event = await env.DB.prepare("SELECT status, detected_at AS detectedAt FROM fall_events WHERE id = ?")
+    .bind(id).first<{ status: FallStatus; detectedAt: string }>();
+  if (!event) return { found: false, accepted: false };
+  if (event.status !== "WAITING_ELDER_RESPONSE") return { found: true, accepted: false, status: event.status };
+
   const now = new Date().toISOString();
   if (action === "safe") {
-    await updateStatus(env, id, "ELDER_SAFE", { elderRespondedAt: now });
-    return json({ id, status: "ELDER_SAFE" }, env);
+    const accepted = await updateStatusIfWaiting(env, id, "ELDER_SAFE", { elderRespondedAt: now });
+    return accepted
+      ? { found: true, accepted: true, status: "ELDER_SAFE" }
+      : { found: true, accepted: false, status: await currentStatus(env, id) };
   }
-  await updateStatus(env, id, "HELP_REQUESTED", { elderRespondedAt: now });
+
+  const accepted = await updateStatusIfWaiting(env, id, "HELP_REQUESTED", { elderRespondedAt: now });
+  if (!accepted) return { found: true, accepted: false, status: await currentStatus(env, id) };
   try {
-    await notifyFamily(env, id, String(event.detected_at));
+    await notifyFamily(env, id, event.detectedAt);
     await updateStatus(env, id, "FAMILY_NOTIFIED", { familyNotifiedAt: new Date().toISOString() });
-    return json({ id, status: "FAMILY_NOTIFIED" }, env);
+    return { found: true, accepted: true, status: "FAMILY_NOTIFIED" };
   } catch (error) {
     await updateStatus(env, id, "FAILED", { error: String(error) });
-    return json({ id, status: "FAILED" }, env, 502);
+    return { found: true, accepted: true, status: "FAILED" };
   }
+}
+
+async function escalateUnansweredEvent(env: Env, id: string, detectedAt: string) {
+  await scheduler.wait(ELDER_RESPONSE_TIMEOUT_MS);
+  const accepted = await updateStatusIfWaiting(env, id, "HELP_REQUESTED");
+  if (!accepted) return;
+
+  try {
+    await notifyFamilyNoResponse(env, id, detectedAt);
+    await updateStatus(env, id, "FAMILY_NOTIFIED", { familyNotifiedAt: new Date().toISOString() });
+  } catch (error) {
+    await updateStatus(env, id, "FAILED", { error: String(error) });
+  }
+}
+
+async function currentStatus(env: Env, id: string) {
+  const event = await env.DB.prepare("SELECT status FROM fall_events WHERE id = ?")
+    .bind(id).first<{ status: FallStatus }>();
+  return event?.status;
+}
+
+async function updateStatusIfWaiting(env: Env, id: string, status: FallStatus, fields: { elderRespondedAt?: string } = {}) {
+  const result = await env.DB.prepare(`UPDATE fall_events SET status = ?,
+    elder_responded_at = COALESCE(?, elder_responded_at), error = NULL
+    WHERE id = ? AND status = 'WAITING_ELDER_RESPONSE'`)
+    .bind(status, fields.elderRespondedAt || null, id).run();
+  return result.meta.changes > 0;
 }
 
 async function updateStatus(env: Env, id: string, status: FallStatus, fields: { elderRespondedAt?: string; familyNotifiedAt?: string; error?: string } = {}) {
@@ -444,6 +486,12 @@ async function notifyFamily(env: Env, eventId: string, detectedAt: string) {
   const userId = await lineRecipient(env, "family");
   if (!userId) throw new Error("尚未綁定家屬 LINE 帳號");
   return linePush(env, userId, [{ type: "text", text: `跌倒告警\n\n長輩表示需要協助，請儘速聯絡或前往確認。\n事件時間：${detectedAt}\n事件編號：${eventId}` }]);
+}
+
+async function notifyFamilyNoResponse(env: Env, eventId: string, detectedAt: string) {
+  const userId = await lineRecipient(env, "family");
+  if (!userId) throw new Error("尚未綁定家屬 LINE 帳號");
+  return linePush(env, userId, [{ type: "text", text: `跌倒告警\n\n系統偵測到疑似跌倒，長輩在 5 秒內沒有回覆。\n請立即聯絡或前往確認。\n事件時間：${detectedAt}\n事件編號：${eventId}` }]);
 }
 
 async function linePush(env: Env, to: string, messages: unknown[]) {
