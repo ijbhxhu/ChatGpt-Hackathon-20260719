@@ -8,6 +8,8 @@ type FallEvent = {
   id: string; captureId?: string; deviceId: string; imageUrl: string; isFall: boolean; confidence?: number; reason: string;
   status: string; detectedAt: string; elderRespondedAt?: string; familyNotifiedAt?: string; error?: string;
 };
+type LineBinding = { role: "elder" | "family"; displayName?: string; boundAt: string };
+type BindingCode = { role: "elder" | "family"; code: string; command: string; expiresAt: string };
 
 const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "").replace(/\/$/, "");
 const statusLabels: Record<string, string> = {
@@ -19,19 +21,22 @@ export default function Home() {
   const [health, setHealth] = useState<Health | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
   const [events, setEvents] = useState<FallEvent[]>([]);
+  const [lineBindings, setLineBindings] = useState<LineBinding[]>([]);
+  const [bindingCode, setBindingCode] = useState<BindingCode | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
   const load = useCallback(async () => {
     if (!API_BASE) { setError("尚未設定 Cloudflare API 位址"); setLoading(false); return; }
     try {
-      const [healthResponse, eventsResponse, devicesResponse] = await Promise.all([
-        fetch(`${API_BASE}/api/health`), fetch(`${API_BASE}/api/events`), fetch(`${API_BASE}/api/devices`)
+      const [healthResponse, eventsResponse, devicesResponse, bindingsResponse] = await Promise.all([
+        fetch(`${API_BASE}/api/health`), fetch(`${API_BASE}/api/events`), fetch(`${API_BASE}/api/devices`), fetch(`${API_BASE}/api/line/bindings`)
       ]);
-      if (!healthResponse.ok || !eventsResponse.ok || !devicesResponse.ok) throw new Error("Cloudflare API 暫時無法連線");
+      if (!healthResponse.ok || !eventsResponse.ok || !devicesResponse.ok || !bindingsResponse.ok) throw new Error("Cloudflare API 暫時無法連線");
       setHealth(await healthResponse.json());
       setEvents(await eventsResponse.json());
       setDevices(await devicesResponse.json());
+      setLineBindings(await bindingsResponse.json());
       setError("");
     } catch (cause) { setError(cause instanceof Error ? cause.message : "讀取失敗"); }
     finally { setLoading(false); }
@@ -49,6 +54,14 @@ export default function Home() {
   async function respond(id: string, action: "safe" | "need_help") {
     await fetch(`${API_BASE}/api/events/${encodeURIComponent(id)}/respond`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action }) });
     await load();
+  }
+
+  async function createBindingCode(role: "elder" | "family") {
+    const response = await fetch(`${API_BASE}/api/line/binding-codes`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ role })
+    });
+    if (!response.ok) { setError("無法產生 LINE 綁定碼，請確認 Bot secrets 已設定"); return; }
+    setBindingCode(await response.json());
   }
 
   return (
@@ -85,6 +98,15 @@ export default function Home() {
         <Stat label="已完成處理" value={stats.resolved} note="流程已結束" />
       </section>
 
+      <section className="linePanel">
+        <div className="sectionTitle"><div><p className="eyebrow">LINE connection</p><h2>照護關係綁定</h2></div><p>產生一次性代碼後，請本人加入 LINE Bot 並傳送綁定指令。代碼 10 分鐘後失效。</p></div>
+        <div className="bindingGrid">
+          <BindingCard role="elder" title="黃爸爸（長輩）" binding={lineBindings.find(item => item.role === "elder")} createCode={createBindingCode} />
+          <BindingCard role="family" title="家屬聯絡人" binding={lineBindings.find(item => item.role === "family")} createCode={createBindingCode} />
+        </div>
+        {bindingCode && <div className="bindingCode" aria-live="polite"><span>請在 LINE Bot 傳送</span><strong>{bindingCode.command}</strong><button type="button" onClick={() => void navigator.clipboard.writeText(bindingCode.command)}>複製指令</button><small>{bindingCode.role === "elder" ? "黃爸爸" : "家屬"}專用 · 10 分鐘內有效</small></div>}
+      </section>
+
       <section className="eventsPanel">
         <div className="sectionTitle"><div><p className="eyebrow">Care events</p><h2>照護事件</h2></div><p>ESP32-CAM 影像經 MQTT 即時送達後，由 AI 協助判斷。</p></div>
         {loading ? <div className="empty">正在同步照護事件…</div> : events.length === 0 ? <div className="empty"><strong>目前沒有事件</strong><span>收到第一張 ESP32-CAM 圖片後，紀錄會顯示在這裡。</span></div> :
@@ -94,6 +116,10 @@ export default function Home() {
       <footer>此系統提供「疑似跌倒提醒」，不作為醫療診斷用途。</footer>
     </main>
   );
+}
+
+function BindingCard({ role, title, binding, createCode }: { role: "elder" | "family"; title: string; binding?: LineBinding; createCode: (role: "elder" | "family") => Promise<void> }) {
+  return <article className="bindingCard"><div className={`avatar ${binding ? "bound" : ""}`}>{role === "elder" ? "爸" : "家"}</div><div><strong>{title}</strong><span>{binding ? `${binding.displayName || "LINE 使用者"} · 已綁定` : "尚未綁定 LINE"}</span></div><button type="button" onClick={() => void createCode(role)}>{binding ? "重新綁定" : "開始綁定"}</button></article>;
 }
 
 function Stat({ label, value, note, alert = false }: { label: string; value: number; note: string; alert?: boolean }) {

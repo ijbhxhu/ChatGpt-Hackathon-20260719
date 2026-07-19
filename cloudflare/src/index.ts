@@ -8,6 +8,7 @@ type FallStatus = "DETECTED" | "NO_FALL" | "WAITING_ELDER_RESPONSE" | "ELDER_SAF
 type Detection = { isFall: boolean; confidence: number; reason: string };
 type TopicKind = "info" | "status" | "meta" | "image";
 type TopicRoute = { deviceId: string; kind: TopicKind };
+type LineRole = "elder" | "family";
 
 export class MqttContainer extends Container<Env> {
   defaultPort = 8080;
@@ -65,7 +66,7 @@ export default {
           mqtt = "error";
           console.error(JSON.stringify({ event: "container_health_failed", error: String(error) }));
         }
-        return json({ ok: db?.ok === 1, mqtt, topicFilter: env.MQTT_TOPIC_FILTER, aiConfigured: Boolean(env.OPENAI_API_KEY), lineConfigured: lineConfigured(env) }, env);
+        return json({ ok: db?.ok === 1, mqtt, topicFilter: env.MQTT_TOPIC_FILTER, aiConfigured: Boolean(env.OPENAI_API_KEY), lineConfigured: await lineConfigured(env) }, env);
       }
       if (url.pathname === "/api/container/start" && request.method === "POST") {
         const container = await ensureMqttContainer(env);
@@ -74,6 +75,8 @@ export default {
       }
       if (url.pathname === "/api/events" && request.method === "GET") return listEvents(env);
       if (url.pathname === "/api/devices" && request.method === "GET") return listDevices(env);
+      if (url.pathname === "/api/line/bindings" && request.method === "GET") return listLineBindings(env);
+      if (url.pathname === "/api/line/binding-codes" && request.method === "POST") return createLineBindingCode(request, env);
       if (url.pathname.startsWith("/api/images/") && request.method === "GET") return getImage(url.pathname.slice(12), env);
       if (url.pathname === "/webhooks/line" && request.method === "POST") return handleLineWebhook(request, env, ctx);
       const responseMatch = url.pathname.match(/^\/api\/events\/([^/]+)\/respond$/);
@@ -193,7 +196,7 @@ async function handleImage(request: Request, deviceId: string, env: Env): Promis
   let status: FallStatus = detection.isFall ? "DETECTED" : "NO_FALL";
   await insertEvent(env, { id, captureId: capture.captureId, deviceId, imageKey, mimeType, ...detection, status, detectedAt });
   await env.DB.prepare("UPDATE captures SET status = 'ANALYZED', error = NULL WHERE capture_id = ?").bind(capture.captureId).run();
-  if (detection.isFall && lineConfigured(env)) {
+  if (detection.isFall && await lineConfigured(env)) {
     try {
       await askElder(env, id);
       status = "WAITING_ELDER_RESPONSE";
@@ -282,17 +285,97 @@ async function handleManualResponse(request: Request, id: string, env: Env) {
   return applyResponse(id, body.action, env);
 }
 
+type LineWebhookEvent = {
+  type: string;
+  source?: { userId?: string };
+  replyToken?: string;
+  message?: { type?: string; text?: string };
+  postback?: { data: string };
+};
+
 async function handleLineWebhook(request: Request, env: Env, ctx: ExecutionContext) {
   const raw = await request.arrayBuffer();
   if (!env.LINE_CHANNEL_SECRET || !await validLineSignature(raw, request.headers.get("x-line-signature") || "", env.LINE_CHANNEL_SECRET)) return new Response("Unauthorized", { status: 401 });
-  const body = JSON.parse(new TextDecoder().decode(raw)) as { events?: Array<{ type: string; postback?: { data: string } }> };
+  const body = JSON.parse(new TextDecoder().decode(raw)) as { events?: LineWebhookEvent[] };
   for (const event of body.events || []) {
-    if (event.type !== "postback" || !event.postback) continue;
-    const params = new URLSearchParams(event.postback.data);
-    const id = params.get("eventId"); const action = params.get("action");
-    if (id && (action === "safe" || action === "need_help")) ctx.waitUntil(applyResponse(id, action, env));
+    if (event.type === "message" && event.message?.type === "text" && event.source?.userId && event.replyToken) {
+      const match = event.message.text?.trim().match(/^綁定\s+([A-Z0-9]{6})$/i);
+      if (match) ctx.waitUntil(bindLineAccount(match[1]!.toUpperCase(), event.source.userId, event.replyToken, env));
+      continue;
+    }
+    if (event.type === "postback" && event.postback) {
+      const params = new URLSearchParams(event.postback.data);
+      const id = params.get("eventId"); const action = params.get("action");
+      if (id && (action === "safe" || action === "need_help")) ctx.waitUntil(applyResponse(id, action, env));
+    }
   }
   return new Response("OK");
+}
+
+async function listLineBindings(env: Env) {
+  const result = await env.DB.prepare(`SELECT role, display_name AS displayName, bound_at AS boundAt
+    FROM line_account_bindings ORDER BY role`).all();
+  return json(result.results, env);
+}
+
+async function createLineBindingCode(request: Request, env: Env) {
+  if (!env.LINE_CHANNEL_ACCESS_TOKEN || !env.LINE_CHANNEL_SECRET) return json({ error: "LINE Bot 尚未設定" }, env, 503);
+  const body = await readJson<{ role?: string }>(request);
+  if (body?.role !== "elder" && body?.role !== "family") return json({ error: "Invalid role" }, env, 400);
+  const code = randomBindingCode();
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 10 * 60_000).toISOString();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM line_binding_codes WHERE role = ? AND used_at IS NULL").bind(body.role),
+    env.DB.prepare(`INSERT INTO line_binding_codes (code, role, expires_at, created_at)
+      VALUES (?, ?, ?, ?)`).bind(code, body.role, expiresAt, now.toISOString())
+  ]);
+  return json({ code, role: body.role, command: `綁定 ${code}`, expiresAt }, env, 201);
+}
+
+async function bindLineAccount(code: string, lineUserId: string, replyToken: string, env: Env) {
+  const bindingCode = await env.DB.prepare(`SELECT role FROM line_binding_codes
+    WHERE code = ? AND used_at IS NULL AND expires_at > ?`).bind(code, new Date().toISOString()).first<{ role: LineRole }>();
+  if (!bindingCode) {
+    await lineReply(env, replyToken, "綁定碼無效或已過期，請回到守護 AI 中台重新產生。");
+    return;
+  }
+  const profile = await getLineProfile(env, lineUserId);
+  const now = new Date().toISOString();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM line_account_bindings WHERE line_user_id = ? AND role <> ?").bind(lineUserId, bindingCode.role),
+    env.DB.prepare(`INSERT INTO line_account_bindings (role, line_user_id, display_name, bound_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(role) DO UPDATE SET line_user_id = excluded.line_user_id,
+        display_name = excluded.display_name, bound_at = excluded.bound_at, updated_at = excluded.updated_at`)
+      .bind(bindingCode.role, lineUserId, profile.displayName, now, now),
+    env.DB.prepare("UPDATE line_binding_codes SET used_at = ? WHERE code = ? AND used_at IS NULL").bind(now, code)
+  ]);
+  const roleLabel = bindingCode.role === "elder" ? "長輩（黃爸爸）" : "家屬";
+  await lineReply(env, replyToken, `綁定成功！${profile.displayName} 已設為${roleLabel}，守護提醒將透過此 LINE 帳號傳送。`);
+}
+
+function randomBindingCode() {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(6));
+  return Array.from(bytes, value => alphabet[value % alphabet.length]).join("");
+}
+
+async function getLineProfile(env: Env, userId: string) {
+  const response = await fetch(`https://api.line.me/v2/bot/profile/${encodeURIComponent(userId)}`, {
+    headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` }
+  });
+  if (!response.ok) return { displayName: "LINE 使用者" };
+  return response.json<{ displayName: string }>();
+}
+
+async function lineReply(env: Env, replyToken: string, text: string) {
+  const response = await fetch("https://api.line.me/v2/bot/message/reply", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ replyToken, messages: [{ type: "text", text }] })
+  });
+  if (!response.ok) throw new Error(`LINE reply ${response.status}`);
 }
 
 async function applyResponse(id: string, action: "safe" | "need_help", env: Env) {
@@ -322,7 +405,9 @@ async function updateStatus(env: Env, id: string, status: FallStatus, fields: { 
 }
 
 async function askElder(env: Env, eventId: string) {
-  return linePush(env, env.ELDER_LINE_USER_ID!, [{ type: "template", altText: "系統偵測到您可能跌倒，是否需要協助？", template: {
+  const userId = await lineRecipient(env, "elder");
+  if (!userId) throw new Error("尚未綁定長輩 LINE 帳號");
+  return linePush(env, userId, [{ type: "template", altText: "系統偵測到您可能跌倒，是否需要協助？", template: {
     type: "confirm", text: "系統偵測到您可能跌倒，請問是否需要協助？", actions: [
       { type: "postback", label: "我沒事", data: `action=safe&eventId=${eventId}` },
       { type: "postback", label: "需要協助", data: `action=need_help&eventId=${eventId}` }
@@ -331,7 +416,9 @@ async function askElder(env: Env, eventId: string) {
 }
 
 async function notifyFamily(env: Env, eventId: string, detectedAt: string) {
-  return linePush(env, env.FAMILY_LINE_USER_ID!, [{ type: "text", text: `跌倒告警\n\n長輩表示需要協助，請儘速聯絡或前往確認。\n事件時間：${detectedAt}\n事件編號：${eventId}` }]);
+  const userId = await lineRecipient(env, "family");
+  if (!userId) throw new Error("尚未綁定家屬 LINE 帳號");
+  return linePush(env, userId, [{ type: "text", text: `跌倒告警\n\n長輩表示需要協助，請儘速聯絡或前往確認。\n事件時間：${detectedAt}\n事件編號：${eventId}` }]);
 }
 
 async function linePush(env: Env, to: string, messages: unknown[]) {
@@ -341,8 +428,16 @@ async function linePush(env: Env, to: string, messages: unknown[]) {
   if (!response.ok) throw new Error(`LINE ${response.status}`);
 }
 
-function lineConfigured(env: Env) {
-  return Boolean(env.LINE_CHANNEL_ACCESS_TOKEN && env.LINE_CHANNEL_SECRET && env.ELDER_LINE_USER_ID && env.FAMILY_LINE_USER_ID);
+async function lineRecipient(env: Env, role: LineRole) {
+  const binding = await env.DB.prepare("SELECT line_user_id AS lineUserId FROM line_account_bindings WHERE role = ?")
+    .bind(role).first<{ lineUserId: string }>();
+  return binding?.lineUserId || (role === "elder" ? env.ELDER_LINE_USER_ID : env.FAMILY_LINE_USER_ID) || null;
+}
+
+async function lineConfigured(env: Env) {
+  if (!env.LINE_CHANNEL_ACCESS_TOKEN || !env.LINE_CHANNEL_SECRET) return false;
+  const [elder, family] = await Promise.all([lineRecipient(env, "elder"), lineRecipient(env, "family")]);
+  return Boolean(elder && family);
 }
 
 async function validLineSignature(body: ArrayBuffer, signature: string, secret: string) {
