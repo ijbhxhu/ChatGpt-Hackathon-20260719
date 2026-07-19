@@ -306,7 +306,9 @@ async function handleLineWebhook(request: Request, env: Env, ctx: ExecutionConte
     if (event.type === "postback" && event.postback) {
       const params = new URLSearchParams(event.postback.data);
       const id = params.get("eventId"); const action = params.get("action");
-      if (id && (action === "safe" || action === "need_help")) ctx.waitUntil(applyResponse(id, action, env));
+      if (id && (action === "safe" || action === "need_help")) {
+        ctx.waitUntil(handleLinePostback(id, action, event.replyToken, env));
+      }
     }
   }
   return new Response("OK");
@@ -378,6 +380,29 @@ async function lineReply(env: Env, replyToken: string, text: string) {
   if (!response.ok) throw new Error(`LINE reply ${response.status}`);
 }
 
+async function handleLinePostback(id: string, action: "safe" | "need_help", replyToken: string | undefined, env: Env) {
+  const event = await env.DB.prepare("SELECT status FROM fall_events WHERE id = ?")
+    .bind(id).first<{ status: FallStatus }>();
+  if (!event) {
+    if (replyToken) await lineReply(env, replyToken, "找不到這筆照護事件，請聯絡照護人員確認。");
+    return;
+  }
+  if (event.status !== "WAITING_ELDER_RESPONSE") {
+    if (replyToken) await lineReply(env, replyToken, "這筆照護事件已處理完成，無需重複操作。");
+    return;
+  }
+
+  const response = await applyResponse(id, action, env);
+  if (!replyToken) return;
+  if (!response.ok) {
+    await lineReply(env, replyToken, "處理失敗，請稍後再試或直接聯絡家屬。");
+    return;
+  }
+  await lineReply(env, replyToken, action === "safe"
+    ? "已收到您回覆「我沒事」，本次提醒已結束。"
+    : "已收到您回覆「需要協助」，系統已通知家屬。");
+}
+
 async function applyResponse(id: string, action: "safe" | "need_help", env: Env) {
   const event = await env.DB.prepare("SELECT * FROM fall_events WHERE id = ?").bind(id).first<Record<string, unknown>>();
   if (!event) return json({ error: "Event not found" }, env, 404);
@@ -409,8 +434,8 @@ async function askElder(env: Env, eventId: string) {
   if (!userId) throw new Error("尚未綁定長輩 LINE 帳號");
   return linePush(env, userId, [{ type: "template", altText: "系統偵測到您可能跌倒，是否需要協助？", template: {
     type: "confirm", text: "系統偵測到您可能跌倒，請問是否需要協助？", actions: [
-      { type: "postback", label: "我沒事", data: `action=safe&eventId=${eventId}` },
-      { type: "postback", label: "需要協助", data: `action=need_help&eventId=${eventId}` }
+      { type: "postback", label: "我沒事", data: `action=safe&eventId=${eventId}`, displayText: "我沒事" },
+      { type: "postback", label: "需要協助", data: `action=need_help&eventId=${eventId}`, displayText: "我需要協助" }
     ]
   } }]);
 }
