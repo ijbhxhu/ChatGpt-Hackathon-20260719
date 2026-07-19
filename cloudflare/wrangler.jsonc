@@ -1,0 +1,56 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "elder-care-ai-hub",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-19",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "MQTT_BROKER_URL": "mqtt://mqttgo.io:1883",
+    "MQTT_TOPIC_FILTER": "lifepilot/device/+/+",
+    "OPENAI_MODEL": "gpt-4.1-mini",
+    "DASHBOARD_ORIGIN": "*"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "elder-care-ai-hub",
+      "database_id": "5db035b3-c279-4933-9507-35d605371e82",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "IMAGES",
+      "bucket_name": "elder-care-ai-hub-images"
+    }
+  ],
+  "containers": [
+    {
+      "class_name": "MqttContainer",
+      "image": "./mqtt-service/Dockerfile",
+      "instance_type": "lite",
+      "max_instances": 1
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MQTT_CONTAINER",
+        "class_name": "MqttContainer"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["MqttContainer"]
+    }
+  ],
+  "triggers": {
+    "crons": ["*/1 * * * *"]
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  }
+}
