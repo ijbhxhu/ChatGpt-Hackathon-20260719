@@ -41,7 +41,7 @@ ESP32 依序發布 `meta` 後立即發布 `image`。圖片必須是「一張完�
 
 管理頁的「模擬安全」與「模擬跌倒」按鈕只會在未設定 OpenAI 金鑰時覆寫 AI 結果，方便展示完整流程。「模擬跌倒」後可在事件卡片點擊「我沒事」或「需要協助」；未設定 LINE 時，通知內容會輸出到後端 console。
 
-也可將本機圖片以原始 binary 發布到 MQTT，驗證與 ESP32 相同的資料路徑：
+也可用本機 JPEG 依序發布 `info → status → meta → image`，驗證與 ESP32 相同的資料路徑：
 
 ```bash
 npm run mqtt:publish -- C:\path\to\test.jpg
@@ -63,4 +63,4 @@ npm run build
 - D1：裝置、擷取紀錄與照護事件
 - R2：原始 JPEG
 - Cloudflare Container：常駐 MQTT subscriber
-- Sites：照護儀表板（待完成正式 Sites 發佈）
+- Sites 照護儀表板：<https://lifepilot-care-dashboard.ijbhxhu.chatgpt.site>（目前僅擁有者可存取）

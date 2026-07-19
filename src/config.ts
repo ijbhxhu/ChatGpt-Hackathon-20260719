@@ -8,7 +8,7 @@ export const config = {
     brokerUrl: optional("MQTT_BROKER_URL"),
     username: optional("MQTT_USERNAME"),
     password: optional("MQTT_PASSWORD"),
-    topic: process.env.MQTT_TOPIC || "lifepilot/device/+/image",
+    topic: process.env.MQTT_TOPIC || "lifepilot/device/esp32cam01/image",
     deviceId: process.env.MQTT_DEVICE_ID || "esp32cam01"
   },
   openai: {

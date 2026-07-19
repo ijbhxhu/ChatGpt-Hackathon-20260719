@@ -301,7 +301,7 @@ PORT=3000
 MQTT_BROKER_URL=wss://broker.example.com:8084/mqtt
 MQTT_USERNAME=
 MQTT_PASSWORD=
-MQTT_TOPIC=lifepilot/device/+/image
+MQTT_TOPIC=lifepilot/device/esp32cam01/image
 MQTT_DEVICE_ID=esp32cam01
 
 OPENAI_API_KEY=
